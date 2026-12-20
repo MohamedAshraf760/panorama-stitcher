@@ -1,33 +1,13 @@
-import re
-import shutil
+import argparse
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
-from IPython.display import Image, display
-
-# =========================
-# CONFIG (tweak & re-run!)
-# =========================
-INPUT_MAX_DIM = 1200      # Downscale each shot for fast, crisp stitching
-MAX_FEATURES = 2000       # SIFT keypoints per image
-RATIO_THRESH = 0.75       # Lowe's ratio test threshold (lower = stricter)
-RANSAC_THRESH = 4.0       # Max reprojection error (px) for homography inliers
-MIN_INLIERS = 12          # Minimum RANSAC inliers required to trust a link
-GAIN_MATCH = True         # Mild per-channel exposure match on overlaps
-MAX_DRAW_MATCHES = 60     # Cap drawn green match lines for clean visuals
-
-SAMPLES_DIR = Path("pano_samples")
-OUT_DIR = Path("pano_outputs")
-IMG_EXTS = {".jpg", ".jpeg", ".png"}
-
-
-def natural_key(path: Path) -> List:
-    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", path.name)]
 
 
 def resize_max_dim(image: np.ndarray, max_dim: int) -> np.ndarray:
+    """Downscale image so its longest side <= max_dim."""
     h, w = image.shape[:2]
     largest = max(h, w)
     if largest <= max_dim:
@@ -43,10 +23,12 @@ def resize_max_dim(image: np.ndarray, max_dim: int) -> np.ndarray:
 def match_and_homography(
     img_src: np.ndarray,
     img_dst: np.ndarray,
-    sift,
-    bf,
-    ratio: float = RATIO_THRESH,
-    ransac_thresh: float = RANSAC_THRESH,
+    sift: cv2.Feature2D,
+    bf: cv2.BFMatcher,
+    ratio: float = 0.75,
+    ransac_thresh: float = 4.0,
+    min_inliers: int = 12,
+    max_draw_matches: int = 60,
 ) -> Tuple[np.ndarray, dict, np.ndarray]:
     """Find homography mapping img_src -> img_dst, diagnostics, and drawn match visual."""
     g_src = cv2.cvtColor(img_src, cv2.COLOR_BGR2GRAY)
@@ -80,9 +62,9 @@ def match_and_homography(
 
     inlier_flags = mask.ravel().astype(bool)
     inlier_count = int(inlier_flags.sum())
-    if inlier_count < MIN_INLIERS:
+    if inlier_count < min_inliers:
         raise RuntimeError(
-            f"Only {inlier_count} RANSAC inliers found (need >= {MIN_INLIERS}). "
+            f"Only {inlier_count} RANSAC inliers found (need >= {min_inliers}). "
             "Check photo order (left -> center -> right) and overlap."
         )
 
@@ -101,7 +83,7 @@ def match_and_homography(
         kp_src,
         img_dst,
         kp_dst,
-        inlier_matches[:MAX_DRAW_MATCHES],
+        inlier_matches[:max_draw_matches],
         None,
         matchColor=(0, 230, 60),
         singlePointColor=(180, 180, 180),
@@ -233,20 +215,30 @@ def fit_with_bar(img: np.ndarray, title: str, target_w: int, max_h: int) -> np.n
     return canvas
 
 
-def stitch_sequence(image_paths: List[Path]) -> None:
+def stitch_sequence(
+    image_paths: List[Path],
+    out_dir: Path,
+    max_dim: int = 1200,
+    max_features: int = 2000,
+    ratio: float = 0.75,
+    ransac_thresh: float = 4.0,
+    min_inliers: int = 12,
+    gain_match: bool = True,
+    max_draw_matches: int = 60,
+) -> None:
     raw_imgs = []
     for p in image_paths:
         im = cv2.imread(str(p))
         if im is None:
             raise FileNotFoundError(f"Could not read image: {p}")
-        raw_imgs.append(resize_max_dim(im, INPUT_MAX_DIM))
+        raw_imgs.append(resize_max_dim(im, max_dim))
 
     n = len(raw_imgs)
     if n < 2:
-        raise ValueError("Upload at least 2 overlapping photos.")
+        raise ValueError("Provide at least 2 overlapping photos.")
 
     anchor = n // 2
-    sift = cv2.SIFT_create(nfeatures=MAX_FEATURES)
+    sift = cv2.SIFT_create(nfeatures=max_features)
     bf = cv2.BFMatcher(cv2.NORM_L2)
 
     H_to_anchor: List[Optional[np.ndarray]] = [None] * n
@@ -255,7 +247,16 @@ def stitch_sequence(image_paths: List[Path]) -> None:
     pair_logs: List[str] = []
 
     for i in range(anchor - 1, -1, -1):
-        H_step, st, vis = match_and_homography(raw_imgs[i], raw_imgs[i + 1], sift, bf)
+        H_step, st, vis = match_and_homography(
+            raw_imgs[i],
+            raw_imgs[i + 1],
+            sift,
+            bf,
+            ratio=ratio,
+            ransac_thresh=ransac_thresh,
+            min_inliers=min_inliers,
+            max_draw_matches=max_draw_matches,
+        )
         H_cur = H_to_anchor[i + 1] @ H_step
         if abs(H_cur[2, 2]) > 1e-12:
             H_cur = H_cur / H_cur[2, 2]
@@ -269,7 +270,16 @@ def stitch_sequence(image_paths: List[Path]) -> None:
         )
 
     for i in range(anchor + 1, n):
-        H_step, st, vis = match_and_homography(raw_imgs[i], raw_imgs[i - 1], sift, bf)
+        H_step, st, vis = match_and_homography(
+            raw_imgs[i],
+            raw_imgs[i - 1],
+            sift,
+            bf,
+            ratio=ratio,
+            ransac_thresh=ransac_thresh,
+            min_inliers=min_inliers,
+            max_draw_matches=max_draw_matches,
+        )
         H_cur = H_to_anchor[i - 1] @ H_step
         if abs(H_cur[2, 2]) > 1e-12:
             H_cur = H_cur / H_cur[2, 2]
@@ -295,7 +305,7 @@ def stitch_sequence(image_paths: List[Path]) -> None:
         )
 
     gain_logs: List[str] = []
-    if GAIN_MATCH:
+    if gain_match:
         for i in range(anchor - 1, -1, -1):
             adj, g = apply_overlap_gain(
                 warped_imgs[i], warped_masks[i], warped_imgs[i + 1], warped_masks[i + 1]  # type: ignore[arg-type]
@@ -328,9 +338,10 @@ def stitch_sequence(image_paths: List[Path]) -> None:
     x0, y0, x1, y1 = largest_valid_rect(union_mask)
     cropped_pano = full_pano[y0:y1, x0:x1].copy()
 
-    full_path = OUT_DIR / "panorama_full.jpg"
-    crop_path = OUT_DIR / "panorama_cropped.jpg"
-    panel_path = OUT_DIR / "panorama_panel.jpg"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    full_path = out_dir / "panorama_full.jpg"
+    crop_path = out_dir / "panorama_cropped.jpg"
+    panel_path = out_dir / "panorama_panel.jpg"
 
     cv2.imwrite(str(full_path), full_pano)
     cv2.imwrite(str(crop_path), cropped_pano)
@@ -373,40 +384,47 @@ def stitch_sequence(image_paths: List[Path]) -> None:
         f"-> Cropped: {cw}x{ch} px ({kept_pct:.1f}% of canvas)"
     )
     print(f"Saved: {crop_path} | {full_path} | {panel_path}")
-    display(Image(filename=str(panel_path), width=980))
 
 
-# =========================
-# SETUP & RUN
-# =========================
-SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
-OUT_DIR.mkdir(parents=True, exist_ok=True)
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Stitch overlapping photos into a cropped panorama using SIFT + RANSAC."
+    )
+    parser.add_argument(
+        "--images",
+        nargs="+",
+        required=True,
+        help="Ordered paths to overlapping photos (left -> center -> right).",
+    )
+    parser.add_argument("--out-dir", default="outputs", help="Folder for saved outputs.")
+    parser.add_argument("--max-dim", type=int, default=1200, help="Max input image side (px).")
+    parser.add_argument("--max-features", type=int, default=2000, help="SIFT keypoints per image.")
+    parser.add_argument("--ratio", type=float, default=0.75, help="Lowe ratio test threshold.")
+    parser.add_argument(
+        "--ransac-thresh", type=float, default=4.0, help="RANSAC reprojection threshold (px)."
+    )
+    parser.add_argument(
+        "--min-inliers", type=int, default=12, help="Minimum inliers required per pair."
+    )
+    parser.add_argument(
+        "--no-gain-match", action="store_true", help="Disable overlap exposure gain matching."
+    )
+    return parser.parse_args()
 
-# Pull any already-uploaded pano_* images from root or old samples/ without touching coin/doc photos
-for src_dir in (Path("."), Path("samples")):
-    if src_dir.exists():
-        for f in src_dir.iterdir():
-            if f.is_file() and f.suffix.lower() in IMG_EXTS and f.name.lower().startswith("pano"):
-                dest = SAMPLES_DIR / f.name
-                if not dest.exists():
-                    shutil.copy2(str(f), str(dest))
 
-image_paths = sorted(
-    (p for p in SAMPLES_DIR.iterdir() if p.is_file() and p.suffix.lower() in IMG_EXTS),
-    key=natural_key,
-)
-
-if len(image_paths) < 2:
-    from google.colab import files
-    print("Upload 3 overlapping photos in order (pano_1.jpg, pano_2.jpg, pano_3.jpg):")
-    uploaded = files.upload()
-    for name in uploaded.keys():
-        shutil.move(name, str(SAMPLES_DIR / name))
-    image_paths = sorted(
-        (p for p in SAMPLES_DIR.iterdir() if p.is_file() and p.suffix.lower() in IMG_EXTS),
-        key=natural_key,
+def main() -> None:
+    args = parse_args()
+    stitch_sequence(
+        image_paths=[Path(p) for p in args.images],
+        out_dir=Path(args.out_dir),
+        max_dim=args.max_dim,
+        max_features=args.max_features,
+        ratio=args.ratio,
+        ransac_thresh=args.ransac_thresh,
+        min_inliers=args.min_inliers,
+        gain_match=not args.no_gain_match,
     )
 
-print("Using:", [p.name for p in image_paths])
-stitch_sequence(image_paths)
-print(f"\nInstalled versions: opencv-python=={cv2.__version__}  numpy=={np.__version__}")
+
+if __name__ == "__main__":
+    main()
